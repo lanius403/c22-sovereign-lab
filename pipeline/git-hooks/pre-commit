@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+# Export the EXACT staged Git index so unstaged edits or untracked files cannot spoof the guard.
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sovereign-lab-staged-XXXXXX")"
+PYTEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/sovereign-lab-pytest-XXXXXX")"
+
+cleanup() {
+  rm -rf "$STAGE_DIR" "$PYTEST_TMP"
+}
+trap cleanup EXIT
+
+echo "[c22-sovereign-lab pre-commit] 0/4 Scanning staged paths, raw blobs, PII/IPs, secrets, and commit identity..."
+
+python3 - "$ROOT" <<'PYEOF'
+import ipaddress
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+root = sys.argv[1]
+
+# 0. Verify commit author/committer email uses a GitHub noreply address (set SOVEREIGN_LAB_ALLOW_DIRECT_EMAIL=1 to override).
+if os.environ.get("SOVEREIGN_LAB_ALLOW_DIRECT_EMAIL") != "1":
+    for var_name in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+        ident_proc = subprocess.run(
+            ["git", "-C", root, "var", var_name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ident_proc.returncode == 0:
+            ident = ident_proc.stdout.strip()
+            m_addr = re.search(r"<([^>]+)>", ident)
+            if m_addr:
+                addr = m_addr.group(1).strip().lower()
+                if not addr.endswith("@users.noreply.github.com") and not addr.endswith("@example.com"):
+                    print(
+                        f"BLOCKED (S7_CUSTODY_AND_GIT_BOUNDARY): {var_name} uses a direct email address instead of "
+                        "@users.noreply.github.com. Configure a GitHub noreply email or set "
+                        "SOVEREIGN_LAB_ALLOW_DIRECT_EMAIL=1 explicitly.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+FORBIDDEN_PATH_RE = re.compile(
+    r"(^|/)\.env(?:rc)?($|\.)"
+    r"|(^|/)(\.netrc|\.npmrc|\.pypirc|\.git-credentials|known_hosts|authorized_keys|tailscaled\.state)$"
+    r"|\.(pem|key|ppk|asc|der|ovpn|p12|pfx|p8|jks|kdbx|age|gpg|pcap|pcapng|sqlite|sqlite3|db|pdf|zim|zip|tar|gz|tgz|zst|7z|iso|dmg|tfstate|mobileconfig|keychain-db)$"
+    r"|(^|/)(id_rsa|id_ed25519|id_ecdsa)[^/]*$"
+    r"|(^|/)[^/]*(secret|credentials)[^/]*$"
+    r"|(^|/)(secrets|vaults|host_dumps|live_audits|private_maps)/",
+    re.IGNORECASE,
+)
+
+# Forbidden secret / custody markers checked on non-exempt blobs (split tokens so this hook does not self-trigger)
+FORBIDDEN_TOKENS = (
+    b"AGE-SECRET-" + b"KEY-",
+    b"BEGIN " + b"PRIVATE KEY",
+    b"BEGIN OPENSSH " + b"PRIVATE KEY",
+    b"BEGIN RSA " + b"PRIVATE KEY",
+    b"BEGIN PGP " + b"PRIVATE KEY BLOCK",
+    b"tl" + b"pub:",
+    b"tl" + b"priv:",
+    b"nl" + b"priv:",
+    b"priv" + b"key:",
+    b"disablement-" + b"secret:",
+)
+
+# Live secret payload patterns blocked UNCONDITIONALLY on EVERY staged blob (even exempt files)
+LIVE_SECRET_PATTERNS = (
+    ("live_age_secret_key", re.compile(rb"AGE-SECRET-" + rb"KEY-(?:PQ-)?1[A-Z0-9]{16,}")),
+    ("live_pem_private_key", re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE " + rb"KEY(?: BLOCK)?-----")),
+    ("live_putty_private_key", re.compile(rb"PuTTY-User-Key-" + rb"File-")),
+    (
+        "live_tailnet_key",
+        re.compile(
+            rb"(?:tl" + rb"pub|tl" + rb"priv|nl" + rb"priv|priv" + rb"key|disablement-" + rb"secret):[0-9A-Za-z+/=_-]{16,}"
+        ),
+    ),
+    ("live_tailscale_auth_key", re.compile(rb"tskey-(?:auth|api|client|scim|webhook)-[A-Za-z0-9]+-[A-Za-z0-9]+")),
+    (
+        "live_wireguard_private_key",
+        re.compile(rb"(?i)(?:private|preshared)[_ -]?key[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9+/]{42,43}="),
+    ),
+    ("live_github_token", re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})\b")),
+    ("live_aws_access_key", re.compile(rb"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
+    (
+        "live_api_secret_key",
+        re.compile(rb"(?:sk-ant-[a-z]+\d{2}-[A-Za-z0-9_-]{32,}|\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,})"),
+    ),
+    (
+        "live_cloud_or_slack_key",
+        re.compile(rb"(?:\bxox[abposr]-[A-Za-z0-9-]{16,}|\bAIza[0-9A-Za-z_-]{35}\b|\b[rs]k_live_[0-9a-zA-Z]{24,}\b)"),
+    ),
+)
+
+# Personal home paths, private/CGNAT/IPv6 IPs, emails & hostnames enforced UNCONDITIONALLY on EVERY file.
+PRIVATE_HOME_PATH_RE = re.compile(
+    rb"(?i)(?:/(?:Users|home)/(?!<name>|Shared\b)[A-Za-z0-9._-]+(?=[/\s\"'`)]|$)|/var/"
+    + rb"folders/|[A-Z]:\\Users\\(?!<name>)[A-Za-z0-9._-]+)"
+)
+IPV4_CANDIDATE_RE = re.compile(rb"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+IPV6_PRIVATE_RE = re.compile(
+    rb"(?i)(?:\b" + rb"fd7a" + rb":115c:a1e0:[0-9a-f:]*|\bf[cd][0-9a-f]{2}:[0-9a-f:]+|\bfe80:[0-9a-f:]+)"
+)
+EMAIL_RE = re.compile(rb"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+ALLOWED_EMAIL_DOMAINS = {b"openssh.com", b"libssh.org", b"users.noreply.github.com", b"example.com"}
+PRIVATE_HOST_RE = re.compile(rb"(?i)\b(?:[a-z0-9-]+\.ts\.net|[a-z0-9-]+\.local)\b")
+SSH_PUBKEY_COMMENT_RE = re.compile(
+    rb"(?:ssh-(?:ed25519|rsa)|sk-ssh-ed25519@openssh\.com)\s+AAAA[A-Za-z0-9+/=]+\s+\S+@\S+"
+)
+ALLOWED_DOC_IPS = {".".join(("100", "100", "100", "100"))}
+FORBIDDEN_IPV4_NETS = tuple(
+    ipaddress.ip_network(f"{'.'.join(octets)}/{prefix}")
+    for octets, prefix in (
+        (("10", "0", "0", "0"), 8),
+        (("172", "16", "0", "0"), 12),
+        (("192", "168", "0", "0"), 16),
+        (("169", "254", "0", "0"), 16),
+        (("100", "64", "0", "0"), 10),
+    )
+)
+
+# Optional local untracked OPSEC denylist (.git/info/opsec-denylist, one literal per line)
+extra_denylist_terms: list[bytes] = []
+git_dir_proc = subprocess.run(["git", "-C", root, "rev-parse", "--git-dir"], capture_output=True, text=True, check=False)
+if git_dir_proc.returncode == 0:
+    gd = Path(git_dir_proc.stdout.strip())
+    if not gd.is_absolute():
+        gd = Path(root) / gd
+    deny_file = gd / "info" / "opsec-denylist"
+    if deny_file.is_file():
+        for raw_line in deny_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            term = raw_line.strip()
+            if term and not term.startswith("#"):
+                extra_denylist_terms.append(term.lower().encode("utf-8"))
+
+# Files exempt ONLY from literal custody-token definitions (NEVER exempt from live secrets, IPs, paths, or PII)
+TOKEN_EXEMPT_PATHS = {
+    "sovereign_lab/contracts.py",
+    "sovereign_lab/gates.py",
+    "sovereign_lab/posture_audit.py",
+    "BUILD_FRAME.md",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "pipeline/check_coherence.py",
+    "pipeline/git-hooks/pre-commit",
+    "tests/test_planted_faults.py",
+    "tests/test_posture_and_comments.py",
+}
+
+staged_paths: set[str] = set()
+for git_args in (
+    ["git", "-C", root, "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=d"],
+    ["git", "-C", root, "-c", "core.quotepath=false", "ls-files", "--cached", "-z"],
+):
+    p = subprocess.run(git_args, check=True, capture_output=True)
+    for raw in p.stdout.split(b"\x00"):
+        if raw:
+            staged_paths.add(raw.decode("utf-8", errors="surrogateescape"))
+
+bad_paths = sorted(p for p in staged_paths if FORBIDDEN_PATH_RE.search(p))
+if bad_paths:
+    print("BLOCKED (S7_CUSTODY_AND_GIT_BOUNDARY): forbidden secret/binary/vault path in staged index:", file=sys.stderr)
+    for bp in bad_paths:
+        print(f"  - {bp}", file=sys.stderr)
+    sys.exit(1)
+
+proc = subprocess.run(
+    ["git", "-C", root, "-c", "core.quotepath=false", "ls-files", "--stage", "-z"],
+    check=True,
+    capture_output=True,
+)
+violations = []
+for entry in (e for e in proc.stdout.split(b"\x00") if e):
+    try:
+        meta, raw_path = entry.split(b"\t", 1)
+    except ValueError:
+        continue
+    mode = meta.split(b" ", 1)[0]
+    path = raw_path.decode("utf-8", errors="surrogateescape")
+    if mode == b"120000":
+        violations.append((path, "staged symlink forbidden (prevents custody-wall escape)"))
+        continue
+    if mode not in (b"100644", b"100755"):
+        violations.append((path, f"unsupported staged git mode ({mode.decode('ascii', 'ignore')})"))
+        continue
+    blob_proc = subprocess.run(
+        ["git", "-C", root, "show", f":{path}"],
+        capture_output=True,
+        check=True,
+    )
+    data = blob_proc.stdout
+    head = data[:256]
+
+    reason = None
+    if b"%PDF-" in head[:16]:
+        reason = "PDF magic (%PDF-)"
+    elif head.startswith(b"SQLite format 3"):
+        reason = "SQLite magic"
+    elif head.startswith(b"ZIM\x04"):
+        reason = "ZIM magic"
+    elif head.startswith(b"PK\x03\x04"):
+        reason = "ZIP archive magic"
+    elif head.startswith(b"\x1f\x8b\x08"):
+        reason = "GZIP archive magic"
+    elif len(data) >= 263 and data[257:263] in (b"ustar\x00", b"ustar "):
+        reason = "TAR archive magic (ustar)"
+    elif head.startswith(b"version https://git-lfs.github.com/spec/v1"):
+        reason = "Git LFS pointer"
+    elif b"\x00" in data[:8192]:
+        reason = "binary NUL byte detected in staged blob"
+
+    if reason is None:
+        for secret_label, secret_re in LIVE_SECRET_PATTERNS:
+            if secret_re.search(data):
+                reason = f"live secret payload ({secret_label})"
+                break
+
+    if reason is None and PRIVATE_HOME_PATH_RE.search(data):
+        reason = "personal local home path leak ([REDACTED_HOME_PATH])"
+
+    if reason is None:
+        for m_ip in IPV4_CANDIDATE_RE.finditer(data):
+            ip_str = m_ip.group(0).decode("ascii", errors="ignore")
+            if ip_str in ALLOWED_DOC_IPS:
+                continue
+            try:
+                addr = ipaddress.IPv4Address(ip_str)
+            except ValueError:
+                continue
+            if any(addr in net for net in FORBIDDEN_IPV4_NETS):
+                reason = "private LAN/Tailnet IPv4 leak ([REDACTED_IPV4])"
+                break
+
+    if reason is None and IPV6_PRIVATE_RE.search(data):
+        reason = "private LAN/Tailnet IPv6 leak ([REDACTED_IPV6])"
+
+    if reason is None and SSH_PUBKEY_COMMENT_RE.search(data):
+        reason = "SSH public key with user@host identity comment"
+
+    if reason is None:
+        for m_em in EMAIL_RE.finditer(data):
+            domain_b = m_em.group(0).lower().rsplit(b"@", 1)[-1]
+            if domain_b not in ALLOWED_EMAIL_DOMAINS:
+                reason = "personal email PII leak ([REDACTED_EMAIL])"
+                break
+
+    if reason is None and PRIVATE_HOST_RE.search(data):
+        reason = "private Tailnet/mDNS hostname leak ([REDACTED_HOST])"
+
+    if reason is None and extra_denylist_terms:
+        low_data = data.lower()
+        for term in extra_denylist_terms:
+            if term in low_data:
+                reason = "matched local .git/info/opsec-denylist entry"
+                break
+
+    if reason is None and path not in TOKEN_EXEMPT_PATHS:
+        for tok in FORBIDDEN_TOKENS:
+            if tok in data:
+                reason = f"forbidden custody/secret token ({tok.decode('ascii', 'ignore')})"
+                break
+
+    if reason is not None:
+        violations.append((path, reason))
+
+if violations:
+    print("BLOCKED (S7_CUSTODY_AND_GIT_BOUNDARY): forbidden payload, PII, IP, or secret in staged blob(s):", file=sys.stderr)
+    for path, reason in violations:
+        print(f"  - {path}: {reason}", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+
+git checkout-index -a --prefix="$STAGE_DIR/"
+cd "$STAGE_DIR"
+
+echo "[c22-sovereign-lab pre-commit] 1/4 Checking Python and shell syntax on staged tree..."
+PY_FILES=()
+while IFS= read -r -d '' py_file; do
+  PY_FILES+=("$py_file")
+done < <(find . -type f -name '*.py' -print0 | sort -z)
+if [[ ${#PY_FILES[@]} -gt 0 ]]; then
+  python3 -m py_compile "${PY_FILES[@]}"
+fi
+
+while IFS= read -r -d '' sh_file; do
+  bash -n "$sh_file"
+done < <(find . -type f \( -name '*.sh' -o -path './pipeline/git-hooks/pre-commit' \) -print0 | sort -z)
+
+echo "[c22-sovereign-lab pre-commit] 2/4 Running mechanical coherence gate on staged tree..."
+python3 pipeline/check_coherence.py --git-root "$ROOT"
+
+echo "[c22-sovereign-lab pre-commit] 3/4 Running unit & planted-fault test suite on staged tree..."
+PYTHONPATH="$STAGE_DIR" python3 -m pytest tests --basetemp "$PYTEST_TMP"
+
+echo "[c22-sovereign-lab pre-commit] 4/4 ALL STAGED-INDEX GATES GREEN."

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "c22-sovereign-lab"
+version = "1.0.0"
+description = "Isolated own-hardware Bill C-22 lawful-access vs. zero-knowledge E2EE architectural lab, December 2026 post-quantum lockdown posture auditor, and Canada Gazette Part I technical brief."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["sovereign_lab*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

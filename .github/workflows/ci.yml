@@ -1,0 +1,46 @@
+name: CI — Coherence, S1-S7 Gates & Public OPSEC Refusal Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install pytest only (core package has zero dependencies)
+        run: python -m pip install pytest
+
+      - name: Syntax check Python and shell scripts
+        run: |
+          find . -type f -name '*.py' -not -path './.git/*' -print0 | xargs -0 python3 -m py_compile
+          bash -n pipeline/install_hooks.sh
+          bash -n pipeline/git-hooks/pre-commit
+
+      - name: Install hook and run mechanical coherence gate (INV1-INV14)
+        run: |
+          bash pipeline/install_hooks.sh
+          python3 pipeline/check_coherence.py --git-root "$GITHUB_WORKSPACE"
+
+      - name: Verify S1-S7 gates via isolated CLI
+        run: python3 -I bin/sovereign-lab.py verify-all --pretty
+
+      - name: Run unit and planted-fault test suite
+        run: |
+          PYTEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/ci-sovereign-lab-pytest-XXXXXX")"
+          PYTHONPATH=. python3 -m pytest tests --basetemp "$PYTEST_TMP" -v
