@@ -1191,8 +1191,8 @@ def check_s7_custody_and_git_boundary(
     else:
         entries, symlinks_found = _collect_repo_entries(root)
 
-    if staged_entries is None and not entries:
-        reasons.append("EMPTY_SCAN_SET: no repository files enumerated")
+    if not entries:
+        reasons.append("EMPTY_SCAN_SET: no repository or staged files enumerated")
 
     for link_rel in symlinks_found:
         reasons.append(f"FORBIDDEN_SYMLINK: {link_rel}")

@@ -240,7 +240,7 @@ def _remediation_for(check_name: str, os_family: str) -> list[str]:
         return [
             "# Review /etc/ssh/sshd_config.d/*.conf (first-match-wins; use 00- prefix) and refuse to overwrite an existing drop-in:",
             "( set -euo pipefail; DROPIN=/etc/ssh/sshd_config.d/00-no-password-auth.conf; [[ ! -e \"$DROPIN\" ]] || { echo \"ERROR: $DROPIN already exists\" >&2; exit 1; }; printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n' | sudo tee \"$DROPIN\" >/dev/null )",
-            "sudo sshd -t && sudo sshd -T | grep -q '^passwordauthentication no$' && (sudo systemctl reload ssh || sudo systemctl restart ssh.socket)",
+            "( set -euo pipefail; sudo sshd -t; CFG=\"$(sudo sshd -T)\"; grep -q '^passwordauthentication no$' <<< \"$CFG\"; (sudo systemctl reload ssh || sudo systemctl restart ssh.socket) )",
         ]
     if check_name == "full_disk_encryption":
         if is_linux:
@@ -562,10 +562,38 @@ def _check_pq_file_crypto_tooling(snap: HostPostureSnapshot) -> dict[str, Any]:
     }
 
 
+_LINUX_UFW_GUARDED_PORTS: frozenset[str] = frozenset({"22", "41641"})
+
+
 def _check_wildcard_listeners(snap: HostPostureSnapshot) -> dict[str, Any]:
     listeners = [w.strip() for w in snap.wildcard_listeners if w.strip()]
-    passed = len(listeners) == 0
-    if passed:
+    guarded_allowed: list[str] = []
+    unexpected: list[str] = []
+    linux_ufw_default_deny = (
+        snap.os_family == "linux"
+        and snap.firewall_enabled is True
+        and snap.firewall_default_deny_inbound is True
+    )
+    for entry in listeners:
+        addr_part = entry.split()[0]
+        m = _WILDCARD_BIND_RE.match(addr_part)
+        if linux_ufw_default_deny and m and m.group(1) in _LINUX_UFW_GUARDED_PORTS:
+            guarded_allowed.append(entry)
+        else:
+            unexpected.append(entry)
+
+    if len(unexpected) == 0:
+        if guarded_allowed:
+            return {
+                "passed": True,
+                "status": "PASS",
+                "detail": (
+                    "Only expected firewall-guarded wildcard listener(s) detected under active "
+                    f"default-deny inbound policy: {', '.join(guarded_allowed)}."
+                ),
+                "observed": [],
+                "guarded_allowed": guarded_allowed,
+            }
         return {
             "passed": True,
             "status": "PASS",
@@ -575,8 +603,8 @@ def _check_wildcard_listeners(snap: HostPostureSnapshot) -> dict[str, Any]:
     return {
         "passed": False,
         "status": "FAIL",
-        "detail": f"Unexpected wildcard listener(s) detected: {', '.join(listeners)}.",
-        "observed": listeners,
+        "detail": f"Unexpected wildcard listener(s) detected: {', '.join(unexpected)}.",
+        "observed": unexpected,
     }
 
 
@@ -899,13 +927,14 @@ def _collect_encrypted_dns(os_family: str, warnings: list[str]) -> tuple[bool | 
                 ):
                     return True, resolvers
                 return False, resolvers
-            warnings.append(f"resolvectl status unavailable: {redact_sensitive_text(err.strip())}")
-        conf = _read_text_safely(Path("/etc/systemd/resolved.conf"))
-        if conf:
-            if re.search(r"(?im)^DNSOverTLS\s*=\s*yes\b", conf):
-                return True, resolvers
-            return False, resolvers
-    return None, resolvers
+            warnings.append(
+                f"resolvectl status unavailable; runtime Linux encrypted DNS state unverified: "
+                f"{redact_sensitive_text((err or out).strip())}"
+            )
+        else:
+            warnings.append("resolvectl binary not found; runtime Linux encrypted DNS state unverified.")
+        # Never infer live DNS-over-TLS enforcement from static /etc/systemd/resolved.conf; fail closed as unverified.
+        return None, resolvers
 
 
 def _collect_pq_file_tools(warnings: list[str]) -> tuple[bool, bool | None, bool]:

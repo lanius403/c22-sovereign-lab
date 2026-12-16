@@ -95,8 +95,12 @@ Host *
 # Confirm effective KexAlgorithms order before connecting
 ssh -G linux-tailnet | grep -E '^(kexalgorithms|passwordauthentication|identitiesonly)'
 
-# Confirm actual wire-level KEX negotiation against your Ubuntu server (never classical ecdh-sha2-nistp256)
-ssh -vvv -o BatchMode=yes linux-tailnet exit 2>&1 | grep -i 'kex: algorithm:'
+# Confirm actual wire-level PQ KEX negotiation AND authenticated login against your Ubuntu server
+# (set -o pipefail ensures SSH auth failure exit 255 fails closed; grep requires PQ mlkem/sntrup, never classical ecdh-sha2-nistp256)
+(
+  set -euo pipefail
+  ssh -vvv -o BatchMode=yes linux-tailnet true 2>&1 | grep -iE 'kex: algorithm: (mlkem|sntrup)'
+)
 ```
 **Expected output:** `debug1: kex: algorithm: mlkem768x25519-sha256` (when peer runs OpenSSH `10.x`) or `sntrup761x25519-sha512@openssh.com` (against Ubuntu 24.04's current OpenSSH `9.6p1` server).
 
@@ -393,22 +397,26 @@ EOF
 )
 ```
 
-**Test syntax AND assert exact effective `sshd -T` values BEFORE reloading (chained with `&&` so invalid config NEVER reloads!):**
+**Test syntax AND assert exact effective `sshd -T` values BEFORE reloading (fail-closed subshell ensures a failed `sshd -T` NEVER reloads!):**
 ```bash
-sudo sshd -t && \
-  sudo sshd -T | grep -q '^kexalgorithms sntrup761x25519-sha512@openssh\.com$' && \
-  sudo sshd -T | grep -q '^passwordauthentication no$' && \
-  sudo sshd -T | grep -q '^permitrootlogin no$' && \
+(
+  set -euo pipefail
+  sudo sshd -t
+  CFG="$(sudo sshd -T)"
+  grep -q '^kexalgorithms sntrup761x25519-sha512@openssh\.com$' <<< "$CFG"
+  grep -q '^passwordauthentication no$' <<< "$CFG"
+  grep -q '^permitrootlogin no$' <<< "$CFG"
   (sudo systemctl reload ssh || sudo systemctl restart ssh.socket)
+)
 ```
 *(Note: On Ubuntu 24.04 with systemd socket activation, `systemctl reload ssh` can report `ssh.service is not active` if no persistent daemon is running; `ssh.socket` spawns fresh `sshd` instances with the new config automatically.)*
 
-Verify effective policy AND test authenticated login from a **fresh second terminal** before closing your primary session (using `set -o pipefail` so any SSH authentication failure exits non-zero even if KEX output was printed):
+Verify effective policy AND test authenticated PQ login from a **fresh second terminal** before closing your primary session (`set -o pipefail` rejects exit 255 auth failures AND `grep -E` rejects classical-only KEX):
 ```bash
-# From your workstation (second terminal) — fails closed if authentication OR PQ KEX fails:
+# From your workstation (second terminal) — fails closed if authentication fails OR classical KEX is negotiated:
 (
   set -euo pipefail
-  ssh -vvv -o BatchMode=yes linux-tailnet true 2>&1 | grep -i 'kex: algorithm:'
+  ssh -vvv -o BatchMode=yes linux-tailnet true 2>&1 | grep -iE 'kex: algorithm: (mlkem|sntrup)'
 )
 ```
 **Expected output:** exit status `0` and `debug1: kex: algorithm: sntrup761x25519-sha512@openssh.com`, while `ufw status verbose` allows only your explicitly permitted `tailscale0` port(s) and denies all other inbound interfaces.
@@ -571,7 +579,7 @@ python3 pipeline/check_coherence.py
 
 | Cadence | Check Command / Action | Pass Criterion (`GO`) |
 | :--- | :--- | :--- |
-| **Immediate (Post-P0)** | `ssh -vvv linux-tailnet exit 2>&1 \| grep -i 'kex: algorithm:'` | Shows `mlkem768x25519-sha256` or `sntrup761x25519-sha512@openssh.com` (never `ecdh-sha2-nistp256`) |
+| **Immediate (Post-P0)** | `( set -euo pipefail; ssh -vvv -o BatchMode=yes linux-tailnet true 2>&1 \| grep -iE 'kex: algorithm: (mlkem\|sntrup)' )` | Exits `0` and shows `mlkem768x25519-sha256` or `sntrup761x25519-sha512@openssh.com` (never `ecdh-sha2-nistp256` or auth failure) |
 | **Immediate (Post-P0)** | `/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate --getstealthmode` | Both Firewall (`State = 1`) and Stealth Mode enabled |
 | **Immediate (Post-P0)** | `sudo lsof -nP -iTCP:5000,7000 -sTCP:LISTEN` | Zero wildcard listeners |
 | **Immediate (Post-P0)** | `tailscale lock status` | `ENABLED`; dual signing keys verified; offline disablement secrets stored safely |

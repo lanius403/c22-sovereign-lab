@@ -9,6 +9,8 @@ import re
 import subprocess
 import sys
 
+import pytest
+
 from sovereign_lab import comment_helper, contracts, gates, lab_runner, posture_audit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -204,6 +206,15 @@ def test_s7_empty_scan_and_partial_git_enumeration_fail_closed(
     assert r_empty["verdict"] == "NO_GO"
     assert any("EMPTY_SCAN_SET" in reason for reason in r_empty["reasons"])
 
+    # Explicit empty staged_entries ([] or {}) MUST also fail closed!
+    for empty_staged in ([], {}):
+        r_empty_staged = gates.check_s7_custody_and_git_boundary(
+            staged_entries=empty_staged,
+            repo_root=REPO_ROOT,
+        )
+        assert r_empty_staged["verdict"] == "NO_GO"
+        assert any("EMPTY_SCAN_SET" in reason for reason in r_empty_staged["reasons"])
+
     # If tracked `git ls-files -z` fails while untracked succeeds, fallback to os.walk MUST still scan files!
     real_run = subprocess.run
 
@@ -223,23 +234,63 @@ def test_linux_posture_collectors_fail_closed_when_live_tools_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Even if `ssh` client exists or static config files exist, Linux collectors MUST NOT infer GO
-    # when live `sshd -T` and `ufw status verbose` are unavailable.
+    # when live `sshd -T`, `ufw status verbose`, or `resolvectl status` are denied or missing.
     monkeypatch.setattr(
         posture_audit,
         "_run_readonly_cmd",
         lambda cmd, timeout_s=4: (1, "", "permission denied"),
     )
-    warnings: list[str] = []
-    kex, pw, src = posture_audit._collect_ssh_posture("linux", warnings)
-    assert kex == []
-    assert pw is None
-    assert src == "unverified"
-    assert any("sshd -T unavailable" in w for w in warnings)
 
-    fw_warnings: list[str] = []
-    fw, stealth, deny = posture_audit._collect_firewall_posture("linux", fw_warnings)
-    assert (fw, stealth, deny) == (None, None, None)
-    assert any("unverified" in w for w in fw_warnings)
+    # Case 1: Tools present on PATH, live commands denied (e.g. non-root)
+    monkeypatch.setattr(posture_audit.shutil, "which", lambda name: f"/usr/sbin/{name}")
+    w_ssh: list[str] = []
+    assert posture_audit._collect_ssh_posture("linux", w_ssh) == ([], None, "unverified")
+    assert any("unverified" in w for w in w_ssh)
+
+    w_fw: list[str] = []
+    assert posture_audit._collect_firewall_posture("linux", w_fw) == (None, None, None)
+    assert any("unverified" in w for w in w_fw)
+
+    w_dns: list[str] = []
+    assert posture_audit._collect_encrypted_dns("linux", w_dns) == (None, [])
+    assert any("unverified" in w for w in w_dns)
+
+    # Case 2: Tools completely absent from host (independent of host/CI runner packages)
+    monkeypatch.setattr(posture_audit.shutil, "which", lambda name: None)
+    monkeypatch.setattr(posture_audit.os.path, "exists", lambda p: False)
+    w_ssh_missing: list[str] = []
+    assert posture_audit._collect_ssh_posture("linux", w_ssh_missing) == ([], None, "unverified")
+    assert any("unverified" in w for w in w_ssh_missing)
+
+    w_fw_missing: list[str] = []
+    assert posture_audit._collect_firewall_posture("linux", w_fw_missing) == (None, None, None)
+    assert any("unverified" in w for w in w_fw_missing)
+
+    w_dns_missing: list[str] = []
+    assert posture_audit._collect_encrypted_dns("linux", w_dns_missing) == (None, [])
+    assert any("unverified" in w for w in w_dns_missing)
+
+    # Linux playbook parity: wildcard SSH (22) & Tailscale (41641) pass ONLY when ufw default-deny is active,
+    # while any unexpected port (e.g., 0.0.0.0:8080) or inactive firewall still fails closed.
+    linux_snap = posture_audit.reference_hardened_snapshot()
+    linux_snap["os_family"] = "linux"
+    linux_snap["firewall_enabled"] = True
+    linux_snap["firewall_default_deny_inbound"] = True
+    linux_snap["wildcard_listeners"] = ["0.0.0.0:22", "[::]:22", "0.0.0.0:41641"]
+    assert posture_audit.evaluate_posture_snapshot(linux_snap)["verdict"] == "GO"
+
+    linux_bad_port = dict(linux_snap)
+    linux_bad_port["wildcard_listeners"] = ["0.0.0.0:22", "0.0.0.0:8080"]
+    rep_bad = posture_audit.evaluate_posture_snapshot(linux_bad_port)
+    assert rep_bad["verdict"] == "NO_GO"
+    assert "no_unexpected_wildcard_listeners" in rep_bad["failed_checks"]
+
+    linux_no_fw = dict(linux_snap)
+    linux_no_fw["firewall_default_deny_inbound"] = False
+    linux_no_fw["stealth_mode_enabled"] = False
+    rep_no_fw = posture_audit.evaluate_posture_snapshot(linux_no_fw)
+    assert rep_no_fw["verdict"] == "NO_GO"
+    assert "no_unexpected_wildcard_listeners" in rep_no_fw["failed_checks"]
 
 
 def test_isolated_cli_subcommands(tmp_path: Path) -> None:
