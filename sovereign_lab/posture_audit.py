@@ -227,7 +227,7 @@ def _remediation_for(check_name: str, os_family: str) -> list[str]:
                 "# On Ubuntu 24.04 (OpenSSH 9.6p1) in /etc/ssh/sshd_config.d/00-pq-hardening.conf:",
                 "KexAlgorithms sntrup761x25519-sha512@openssh.com",
                 "# Once upgraded to OpenSSH 10.x, prepend mlkem768x25519-sha256,sntrup761x25519-sha512,",
-                "( set -euo pipefail; sudo sshd -t; CFG=\"$(sudo sshd -T)\"; grep -qiE '^kexalgorithms (mlkem|sntrup)' <<< \"$CFG\"; (sudo systemctl reload ssh || sudo systemctl restart ssh.socket) )",
+                "( set -euo pipefail; sudo sshd -t; CFG=\"$(sudo sshd -T)\"; grep -qiE '^kexalgorithms (mlkem|sntrup)' <<< \"$CFG\"; grep -q '^passwordauthentication no$' <<< \"$CFG\"; grep -q '^kbdinteractiveauthentication no$' <<< \"$CFG\"; (sudo systemctl reload ssh || sudo systemctl restart ssh.socket) )",
             ]
         return [
             "# Review and update OpenSSH client KexAlgorithms so PQ hybrid KEX is negotiated first:",
