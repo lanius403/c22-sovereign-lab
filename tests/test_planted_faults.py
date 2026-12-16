@@ -292,6 +292,31 @@ def test_linux_posture_collectors_fail_closed_when_live_tools_unavailable(
     assert rep_no_fw["verdict"] == "NO_GO"
     assert "no_unexpected_wildcard_listeners" in rep_no_fw["failed_checks"]
 
+    # Listener collector failure MUST return None and evaluate NO_GO (never fail-open empty list!)
+    w_listen_fail: list[str] = []
+    assert posture_audit._collect_wildcard_listeners("linux", w_listen_fail) is None
+    assert any("unverified" in w for w in w_listen_fail)
+    snap_listen_none = posture_audit.reference_hardened_snapshot()
+    snap_listen_none["wildcard_listeners"] = None
+    rep_listen_none = posture_audit.evaluate_posture_snapshot(snap_listen_none)
+    assert rep_listen_none["verdict"] == "NO_GO"
+    assert "no_unexpected_wildcard_listeners" in rep_listen_none["failed_checks"]
+
+    # macOS scutil --dns must NOT false-pass on unrelated 'https://' text outside structured protocol/nameserver lines
+    monkeypatch.setattr(
+        posture_audit,
+        "_run_readonly_cmd",
+        lambda cmd, timeout_s=4: (
+            0,
+            "resolver #1\n  search domain[0] : https://example.com\n  nameserver[0] : 192.0.2.53\n",
+            "",
+        ),
+    )
+    w_dns_mac: list[str] = []
+    enc_mac, resolvers_mac = posture_audit._collect_encrypted_dns("darwin", w_dns_mac)
+    assert enc_mac is False
+    assert resolvers_mac == ["192.0.2.53"]
+
 
 def test_isolated_cli_subcommands(tmp_path: Path) -> None:
     cli_bin = REPO_ROOT / "bin" / "sovereign-lab.py"

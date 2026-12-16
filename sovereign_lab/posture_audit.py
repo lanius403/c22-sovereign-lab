@@ -120,7 +120,7 @@ class HostPostureSnapshot:
     age_installed: bool = False
     age_pq_supported: bool | None = None
     restic_installed: bool = False
-    wildcard_listeners: list[str] = field(default_factory=list)
+    wildcard_listeners: list[str] | None = field(default_factory=list)
     collection_warnings: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -137,13 +137,16 @@ class HostPostureSnapshot:
         else:
             kex_list = []
 
-        wildcard_raw = data.get("wildcard_listeners", [])
-        if isinstance(wildcard_raw, str):
-            wildcard_list = [wildcard_raw.strip()] if wildcard_raw.strip() else []
-        elif isinstance(wildcard_raw, Sequence):
-            wildcard_list = [str(w).strip() for w in wildcard_raw if str(w).strip()]
+        if "wildcard_listeners" in data and data["wildcard_listeners"] is None:
+            wildcard_list: list[str] | None = None
         else:
-            wildcard_list = []
+            wildcard_raw = data.get("wildcard_listeners", [])
+            if isinstance(wildcard_raw, str):
+                wildcard_list = [wildcard_raw.strip()] if wildcard_raw.strip() else []
+            elif isinstance(wildcard_raw, Sequence):
+                wildcard_list = [str(w).strip() for w in wildcard_raw if str(w).strip()]
+            else:
+                wildcard_list = None
 
         dns_raw = data.get("dns_resolvers", [])
         if isinstance(dns_raw, Sequence) and not isinstance(dns_raw, (str, bytes)):
@@ -389,11 +392,15 @@ def _check_ssh_password_auth(snap: HostPostureSnapshot) -> dict[str, Any]:
         passed = False
 
     if passed:
+        scope_label = (
+            "SSH client" if snap.ssh_config_source == "ssh_client_effective" else "SSH"
+        )
         return {
             "passed": True,
             "status": "PASS",
-            "detail": "SSH password authentication is disabled (key/FIDO2 auth only).",
+            "detail": f"{scope_label} password authentication is disabled (key/FIDO2 auth only; source={snap.ssh_config_source}).",
             "observed": val,
+            "source": snap.ssh_config_source,
         }
     return {
         "passed": False,
@@ -538,9 +545,9 @@ def _check_pq_file_crypto_tooling(snap: HostPostureSnapshot) -> dict[str, Any]:
     if passed:
         tools: list[str] = []
         if age_pq_ok:
-            tools.append("age (PQ-verified)")
+            tools.append("age (asymmetric PQ ML-KEM-768 verified)")
         if restic_ok:
-            tools.append("restic")
+            tools.append("restic (symmetric AES-256 encrypted backup)")
         return {
             "passed": True,
             "status": "PASS",
@@ -566,6 +573,13 @@ _LINUX_UFW_GUARDED_PORTS: frozenset[str] = frozenset({"22", "41641"})
 
 
 def _check_wildcard_listeners(snap: HostPostureSnapshot) -> dict[str, Any]:
+    if snap.wildcard_listeners is None:
+        return {
+            "passed": False,
+            "status": "FAIL",
+            "detail": "Wildcard network listener inspection was unavailable (unverified; fail-closed).",
+            "observed": None,
+        }
     listeners = [w.strip() for w in snap.wildcard_listeners if w.strip()]
     guarded_allowed: list[str] = []
     unexpected: list[str] = []
@@ -896,15 +910,15 @@ def _collect_encrypted_dns(os_family: str, warnings: list[str]) -> tuple[bool | 
             resolvers = sorted(
                 set(re.findall(r"nameserver\[\d+\]\s*:\s*([^\s]+)", out))
             )
-            encrypted_markers = (
-                "dnsoverhttps",
-                "dnsovertls",
-                "https://",
-                "tls://",
-                "ohttp",
-                "oblivious",
+            encrypted_line_re = re.compile(
+                r"(?im)^\s*(?:"
+                r"nameserver\[\d+\]\s*:\s*(?:https://|tls://)"
+                r"|(?:protocol|type)\s*:\s*(?:doh|dot|https|tls|ohttp|dnsoverhttps|dnsovertls)\b"
+                r"|options\s*:.*\b(?:dnsoverhttps|dnsovertls|oblivious|ohttp)\b"
+                r"|.*\b(?:dnsoverhttps|dnsovertls)\b"
+                r")"
             )
-            if any(marker in low for marker in encrypted_markers):
+            if encrypted_line_re.search(out):
                 return True, resolvers
             if resolvers:
                 return False, resolvers
@@ -964,12 +978,12 @@ def _collect_pq_file_tools(warnings: list[str]) -> tuple[bool, bool | None, bool
     return age_installed, age_pq_supported, restic_installed
 
 
-def _collect_wildcard_listeners(os_family: str, warnings: list[str]) -> list[str]:
+def _collect_wildcard_listeners(os_family: str, warnings: list[str]) -> list[str] | None:
     found: list[str] = []
     if os_family == "darwin":
         lsof_bin = shutil.which("lsof") or "/usr/sbin/lsof"
         rc, out, err = _run_readonly_cmd([lsof_bin, "-nP", "-iTCP", "-sTCP:LISTEN"])
-        if rc == 0 and out:
+        if rc == 0:
             for line in out.splitlines()[1:]:
                 parts = line.split()
                 if len(parts) < 9:
@@ -985,7 +999,7 @@ def _collect_wildcard_listeners(os_family: str, warnings: list[str]) -> list[str
         # Fallback to netstat -an -p tcp
         netstat = shutil.which("netstat") or "/usr/sbin/netstat"
         rc2, out2, err2 = _run_readonly_cmd([netstat, "-an", "-p", "tcp"])
-        if rc2 == 0 and out2:
+        if rc2 == 0:
             for line in out2.splitlines():
                 if "LISTEN" not in line:
                     continue
@@ -1000,15 +1014,15 @@ def _collect_wildcard_listeners(os_family: str, warnings: list[str]) -> list[str
                         found.append(entry)
             return sorted(found)
         warnings.append(
-            f"listener inspection unavailable: {redact_sensitive_text((err or err2).strip())}"
+            f"listener inspection unavailable (unverified): {redact_sensitive_text((err or err2).strip())}"
         )
-        return found
+        return None
 
     if os_family == "linux":
         ss_bin = shutil.which("ss")
         if ss_bin:
             rc, out, err = _run_readonly_cmd([ss_bin, "-H", "-lntu"])
-            if rc == 0 and out:
+            if rc == 0:
                 for line in out.splitlines():
                     parts = line.split()
                     if len(parts) < 5:
@@ -1018,8 +1032,14 @@ def _collect_wildcard_listeners(os_family: str, warnings: list[str]) -> list[str
                         if local_addr not in found:
                             found.append(local_addr)
                 return sorted(found)
-            warnings.append(f"ss -H -lntu unavailable: {redact_sensitive_text(err.strip())}")
-    return found
+            warnings.append(
+                f"ss -H -lntu unavailable (unverified): {redact_sensitive_text((err or out).strip())}"
+            )
+            return None
+        warnings.append("ss binary not found; wildcard listener inspection unavailable (unverified).")
+        return None
+    warnings.append(f"listener inspection unsupported on os_family={os_family!r} (unverified).")
+    return None
 
 
 def collect_local_host_snapshot() -> dict[str, Any]:
