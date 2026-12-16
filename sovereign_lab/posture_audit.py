@@ -247,7 +247,7 @@ def _remediation_for(check_name: str, os_family: str) -> list[str]:
             return [
                 "# If root ext4 partition is unencrypted, store sensitive working sets inside an encrypted vault or re-provision with LUKS2:",
                 "findmnt -n -o SOURCE / && lsblk -rn -s -o NAME,TYPE,FSTYPE \"$(findmnt -n -o SOURCE /)\"",
-                "age-keygen -pq -o ~/.config/age/pq-vault.key  # Store offline/YubiKey-backed; never commit to Git",
+                "age-keygen -o ~/.config/age/pq-vault.key  # Native ML-KEM-768 on age v1.4+ (use -pq on age 1.3.x); never commit to Git",
             ]
         return [
             "# Enable FileVault full-disk encryption with offline recovery key escrow:",
@@ -257,11 +257,8 @@ def _remediation_for(check_name: str, os_family: str) -> list[str]:
     if check_name == "host_firewall_and_stealth":
         if is_linux:
             return [
-                "# Confirm you are connected over tailscale0 (who -m && ip -br addr show tailscale0) BEFORE enabling ufw:",
-                "sudo ufw default deny incoming",
-                "sudo ufw default allow outgoing",
-                "sudo ufw allow in on tailscale0 to any port 22 proto tcp",
-                "sudo ufw enable && sudo ufw status verbose",
+                "# Run inside a fail-closed subshell ONLY after confirming SSH arrives over tailscale0:",
+                "( set -euo pipefail; TS_IP=$(tailscale ip -4); [[ \"${SSH_CONNECTION:-}\" == *\" $TS_IP \"* ]] || { echo 'Not connected over tailscale0' >&2; exit 1; }; sudo ufw default deny incoming; sudo ufw default allow outgoing; sudo ufw allow in on tailscale0 to any port 22 proto tcp; sudo ufw allow 41641/udp; sudo ufw enable; sudo ufw status verbose )",
             ]
         return [
             "# Enable macOS Application Firewall and Stealth Mode (read current state first):",

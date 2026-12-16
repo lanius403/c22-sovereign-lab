@@ -10,7 +10,7 @@
 ## 0. Operator Safety Floor & Threat Context
 
 ### Why Act Now (December 2026 Threat Baseline)
-1. **December 2, 2026 Classical Cryptography Warning:** Following independent discoveries by Anthropic and OpenAI of mathematical weaknesses in legacy classical internet cryptography, NSA, CISA, and ONCD urged accelerated transition to finalized **NIST Post-Quantum Cryptography (PQC)** standards (`FIPS 203 ML-KEM`, `FIPS 204 ML-DSA`, `FIPS 205 SLH-DSA`), which are **unaffected**, while a nine-firm industry coalition moved internal migration deadlines forward to **H1 2027**. Classical-only key exchange (`ecdh-sha2-nistp256`, classical `X25519`) is no longer adequate for Harvest-Now-Decrypt-Later (HNDL) or forward confidentiality defense.
+1. **December 2, 2026 Classical Cryptography Warnings *(details withheld; see [Brief §7](C22_TECHNICAL_THREAT_MODEL_AND_GAZETTE_BRIEF.md#7-unconfirmed--withheld-technical-details--methodology-limitations))*:** Reported independent findings by frontier AI laboratories regarding legacy classical cryptography, paired with accelerated **NIST Post-Quantum Cryptography (PQC)** transition guidance (`FIPS 203 ML-KEM`, `FIPS 204 ML-DSA`, `FIPS 205 SLH-DSA`), reinforce moving off classical-only key exchange (`ecdh-sha2-nistp256`, classical `X25519`) immediately to defend against Harvest-Now-Decrypt-Later (HNDL) collection. *(Exact mathematical details remain withheld; verify current primary NIST, CISA, and CCCS bulletins directly.)*
 2. **Assume Network & Provider Exposure:** Following the 2024 **Salt Typhoon** intrusions into telecommunications lawful-intercept infrastructure, CISA and the FBI advised migrating sensitive traffic onto audited end-to-end encryption (E2EE) with hardware-backed MFA. Under Canada's Bill C-22 (s. 2(4)), only **user-held encryption** sits outside provider decryption compulsion; provider-held cloud storage and unencrypted network metadata remain structurally exposed.
 
 ### Hard Operational Guardrails
@@ -51,7 +51,7 @@
   fi
 )
 ```
-*(Rollback at any time: `cp -a "$BACKUP" ~/.ssh/config`.)*
+*(Rollback at any time using the verified backup path printed above: `cp -a ~/.ssh/config.bak.<TIMESTAMP> ~/.ssh/config`.)*
 
 **Step 2 — Verify which PQ KEX algorithms your macOS SSH binary supports:**
 ```bash
@@ -170,9 +170,9 @@ tailscale lock init --confirm --gen-disablements 3 "$K1" "$K2"
 ```
 **Immediately upon completion:**
 1. Copy the three printed **disablement secrets** (`<DISABLEMENT_SECRET_1..3>`) into your **encrypted password manager** (e.g., Apple Passwords / KeePassXC / 1Password) and/or a **physical fireproof safe** (never in plaintext cloud notes, chat logs, or Git).
-2. Wipe your clipboard and clear your terminal scrollback:
+2. Wipe your clipboard and erase terminal scrollback (`Cmd + K` in Apple Terminal):
 ```bash
-pbcopy < /dev/null && clear
+pbcopy < /dev/null && printf '\e[3J\e[H\e[2J'
 ```
 3. Confirm that **both** Workstation and Linux Server appear as trusted signing keys:
 ```bash
@@ -312,30 +312,38 @@ Confirm active resolvers no longer fall back to an untrusted plaintext LAN gatew
 > 2. Connect **over `<SERVER_TAILSCALE_IP>` (`tailscale0`) FIRST** and keep this primary SSH session open until a **fresh second terminal** successfully authenticates and passes verification.
 > 3. **Stop condition:** If `sudo sshd -t` fails, if `sudo sshd -T` does not show the expected effective KEX/auth values, or if a fresh second terminal cannot log in, **immediately roll back** (`sudo rm -f /etc/ssh/sshd_config.d/00-pq-hardening.conf && sudo systemctl reload ssh` and/or `sudo ufw disable`) from the still-open primary session!
 
-#### Step 1 — Restrict Inbound Traffic via `ufw` to `tailscale0` Only (Safe Lockout-Prevention Order)
+#### Step 1 — Restrict Inbound Traffic via `ufw` to `tailscale0` Only (Fail-Closed Lockout-Prevention Subshell)
 
 ```bash
-# Confirm your current SSH session is arriving over tailscale0 (STOP if not!)
-who -m
+# Inspect current rules first (read-only)
 ip -br addr show tailscale0
 sudo ufw status verbose
 
-# Configure UFW rules BEFORE enabling the firewall
-sudo ufw default deny incoming
-sudo ufw default allow outgoing
+# Fail-closed subshell: ABORTS automatically unless your current SSH session arrives on tailscale0!
+(
+  set -euo pipefail
+  TS_IP="$(tailscale ip -4)"
+  if [[ "${SSH_CONNECTION:-}" != *" ${TS_IP} "* ]]; then
+    echo "ERROR: Current SSH session is NOT arriving over tailscale0 (${TS_IP}). Reconnect over Tailscale first!" >&2
+    exit 1
+  fi
 
-# Option A (least privilege, strict SSH-only): allow only TCP/22 on tailscale0
-sudo ufw allow in on tailscale0 to any port 22 proto tcp comment 'SSH via Tailscale only'
+  sudo ufw default deny incoming
+  sudo ufw default allow outgoing
 
-# Option B (only if hosting additional Tailnet-Lock-signed services on tailscale0):
-# sudo ufw allow in on tailscale0 to any port <SERVICE_PORT> proto tcp comment 'Internal tailnet service'
-sudo ufw allow 41641/udp comment 'Tailscale WireGuard direct peer-to-peer'
+  # Option A (least privilege, strict SSH-only): allow only TCP/22 on tailscale0
+  sudo ufw allow in on tailscale0 to any port 22 proto tcp comment 'SSH via Tailscale only'
 
-# Enable UFW and confirm ruleset
-sudo ufw --force enable
-sudo ufw status verbose
+  # Option B (only if hosting additional Tailnet-Lock-signed services on tailscale0):
+  # sudo ufw allow in on tailscale0 to any port <SERVICE_PORT> proto tcp comment 'Internal tailnet service'
+  sudo ufw allow 41641/udp comment 'Tailscale WireGuard direct peer-to-peer'
+
+  # Interactive confirmation prompt (no --force)
+  sudo ufw enable
+  sudo ufw status verbose
+)
 ```
-*(Verify you can open a **second** SSH session over `<SERVER_TAILSCALE_IP>` right now before touching `sshd_config.d`. Rollback if needed: `sudo ufw disable`.)*
+*(Verify you can open a **second** SSH session over `<SERVER_TAILSCALE_IP>` right now before touching `sshd_config.d`. Rollback from your still-open primary session if needed: `sudo ufw disable`.)*
 
 #### Step 2 — Enforce Post-Quantum SSH KEX & Disable Password Auth (`00-` First-Match-Wins Drop-In)
 
@@ -349,9 +357,16 @@ sudo sshd -T | grep -E '^(kexalgorithms|passwordauthentication|kbdinteractiveaut
 ssh -Q kex | grep -E 'mlkem|sntrup'
 ```
 
-Because OpenSSH applies a **first-match-wins** rule across drop-ins sorted lexicographically (so `50-cloud-init.conf` would override `99-*.conf`!), name the hardening drop-in **`00-pq-hardening.conf`**:
+Because OpenSSH applies a **first-match-wins** rule across drop-ins sorted lexicographically (so `50-cloud-init.conf` would override `99-*.conf`!), create **`00-pq-hardening.conf`** inside a fail-closed guard that refuses to silently overwrite an existing file:
 ```bash
-sudo tee /etc/ssh/sshd_config.d/00-pq-hardening.conf >/dev/null <<'EOF'
+(
+  set -euo pipefail
+  DROPIN="/etc/ssh/sshd_config.d/00-pq-hardening.conf"
+  if [[ -e "$DROPIN" ]]; then
+    echo "ERROR: $DROPIN already exists; back it up and review before modifying." >&2
+    exit 1
+  fi
+  sudo tee "$DROPIN" >/dev/null <<'EOF'
 # December 2026 Ubuntu 24.04 SSH Hardening (00- prefix wins first-match evaluation)
 # Enforce hybrid post-quantum KEX on Ubuntu 24.04 OpenSSH 9.6p1
 # NOTE: Once upgraded to OpenSSH 10.x, prepend mlkem768x25519-sha256,sntrup761x25519-sha512,
@@ -367,14 +382,18 @@ PermitRootLogin no
 AllowAgentForwarding no
 X11Forwarding no
 EOF
+)
 ```
 
-**Test syntax AND verify effective `sshd -T` output BEFORE reloading (chained with `&&` so invalid config NEVER reloads!):**
+**Test syntax AND assert exact effective `sshd -T` values BEFORE reloading (chained with `&&` so invalid config NEVER reloads!):**
 ```bash
 sudo sshd -t && \
-  sudo sshd -T | grep -E '^(kexalgorithms|passwordauthentication|kbdinteractiveauthentication|permitrootlogin)' && \
-  sudo systemctl reload ssh
+  sudo sshd -T | grep -q '^kexalgorithms sntrup761x25519-sha512@openssh\.com$' && \
+  sudo sshd -T | grep -q '^passwordauthentication no$' && \
+  sudo sshd -T | grep -q '^permitrootlogin no$' && \
+  (sudo systemctl reload ssh || sudo systemctl restart ssh.socket)
 ```
+*(Note: On Ubuntu 24.04 with systemd socket activation, `systemctl reload ssh` can report `ssh.service is not active` if no persistent daemon is running; `ssh.socket` spawns fresh `sshd` instances with the new config automatically.)*
 
 Verify effective policy AND test login from a **fresh second terminal** before closing your primary session:
 ```bash

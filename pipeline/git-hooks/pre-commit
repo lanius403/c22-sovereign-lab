@@ -34,19 +34,29 @@ if os.environ.get("SOVEREIGN_LAB_ALLOW_DIRECT_EMAIL") != "1":
             text=True,
             check=False,
         )
-        if ident_proc.returncode == 0:
-            ident = ident_proc.stdout.strip()
-            m_addr = re.search(r"<([^>]+)>", ident)
-            if m_addr:
-                addr = m_addr.group(1).strip().lower()
-                if not addr.endswith("@users.noreply.github.com") and not addr.endswith("@example.com"):
-                    print(
-                        f"BLOCKED (S7_CUSTODY_AND_GIT_BOUNDARY): {var_name} uses a direct email address instead of "
-                        "@users.noreply.github.com. Configure a GitHub noreply email or set "
-                        "SOVEREIGN_LAB_ALLOW_DIRECT_EMAIL=1 explicitly.",
-                        file=sys.stderr,
-                    )
-                    sys.exit(1)
+        if ident_proc.returncode != 0:
+            print(
+                f"BLOCKED (S7_CUSTODY_AND_GIT_BOUNDARY): failed to resolve {var_name} via `git var`.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        ident = ident_proc.stdout.strip()
+        m_addr = re.search(r"<([^>]+)>", ident)
+        if not m_addr:
+            print(
+                f"BLOCKED (S7_CUSTODY_AND_GIT_BOUNDARY): unable to parse email from {var_name}.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        addr = m_addr.group(1).strip().lower()
+        if not addr.endswith("@users.noreply.github.com") and not addr.endswith("@example.com"):
+            print(
+                f"BLOCKED (S7_CUSTODY_AND_GIT_BOUNDARY): {var_name} uses a direct email address instead of "
+                "@users.noreply.github.com. Configure a GitHub noreply email or set "
+                "SOVEREIGN_LAB_ALLOW_DIRECT_EMAIL=1 explicitly.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
 FORBIDDEN_PATH_RE = re.compile(
     r"(^|/)\.env(?:rc)?($|\.)"
@@ -103,7 +113,7 @@ LIVE_SECRET_PATTERNS = (
 # Personal home paths, private/CGNAT/IPv6 IPs, emails & hostnames enforced UNCONDITIONALLY on EVERY file.
 PRIVATE_HOME_PATH_RE = re.compile(
     rb"(?i)(?:/(?:Users|home)/(?!<name>|Shared\b)[A-Za-z0-9._-]+(?=[/\s\"'`)]|$)|/var/"
-    + rb"folders/|[A-Z]:\\Users\\(?!<name>)[A-Za-z0-9._-]+)"
+    + rb"folders/|/Volumes/[A-Za-z0-9._ -]+|/root/[A-Za-z0-9._-]+|[A-Z]:\\Users\\(?!<name>)[A-Za-z0-9._-]+)"
 )
 IPV4_CANDIDATE_RE = re.compile(rb"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 IPV6_PRIVATE_RE = re.compile(
@@ -214,7 +224,7 @@ for entry in (e for e in proc.stdout.split(b"\x00") if e):
         reason = "TAR archive magic (ustar)"
     elif head.startswith(b"version https://git-lfs.github.com/spec/v1"):
         reason = "Git LFS pointer"
-    elif b"\x00" in data[:8192]:
+    elif b"\x00" in data:
         reason = "binary NUL byte detected in staged blob"
 
     if reason is None:

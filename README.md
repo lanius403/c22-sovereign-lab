@@ -12,7 +12,7 @@ An open, zero-dependency, read-only **December 2026 Post-Quantum Lockdown Postur
 
 ## 15-Minute Sovereign Lockdown Guide (macOS, Linux & Mobile)
 
-Bill C-22 Part 2 (SAAIA) centers on **provider-held keys**, **centralized access portals**, and **up to 180-day metadata stores**—the exact attack surface compromised in the 2024 Salt Typhoon telecom intrusions. Even under Bill C-22 s. 2(4), service providers cannot be compelled to decrypt **user-held end-to-end encryption** they do not hold keys for. Meanwhile, the December 2, 2026 multi-agency warning urged accelerating off legacy classical cryptography toward finalized **NIST Post-Quantum Cryptography (`FIPS 203 ML-KEM`, `FIPS 204 ML-DSA`, `FIPS 205 SLH-DSA`)**.
+Bill C-22 Part 2 (SAAIA) centers on **provider-held keys**, **centralized access portals**, and **up to 180-day metadata stores**—the exact attack surface compromised in the 2024 Salt Typhoon telecom intrusions. Even under Bill C-22 s. 2(4), service providers cannot be compelled to decrypt **user-held end-to-end encryption** they do not hold keys for. Meanwhile, reported December 2, 2026 classical-cryptography warnings reinforced accelerating migration onto finalized **NIST Post-Quantum Cryptography (`FIPS 203 ML-KEM`, `FIPS 204 ML-DSA`, `FIPS 205 SLH-DSA`)** *(see [Section 7 of the Technical Brief](docs/C22_TECHNICAL_THREAT_MODEL_AND_GAZETTE_BRIEF.md#7-unconfirmed--withheld-technical-details--methodology-limitations) for withheld technical details and source-verification caveats)*.
 
 Run the read-only local posture auditor first to see your machine's real gaps:
 ```bash

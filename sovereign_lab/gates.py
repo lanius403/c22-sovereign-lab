@@ -49,7 +49,7 @@ _FORBIDDEN_PATH_EXTRA_RE = re.compile(
 )
 _PRIVATE_HOME_PATH_RE = re.compile(
     rb"(?i)(?:/(?:Users|home)/(?!<name>|Shared\b)[A-Za-z0-9._-]+(?=[/\s\"'`)]|$)|/var/"
-    + rb"folders/|[A-Z]:\\Users\\(?!<name>)[A-Za-z0-9._-]+)"
+    + rb"folders/|/Volumes/[A-Za-z0-9._ -]+|/root/[A-Za-z0-9._-]+|[A-Z]:\\Users\\(?!<name>)[A-Za-z0-9._-]+)"
 )
 _IPV4_CANDIDATE_RE = re.compile(rb"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _IPV6_PRIVATE_RE = re.compile(
@@ -977,6 +977,7 @@ def _check_entry_path_and_content(rel_path: str, raw_bytes: bytes | None) -> lis
             break
 
     if raw_bytes is None:
+        violations.append(f"UNREADABLE_FILE: {norm}")
         return violations
 
     head = raw_bytes[:256]
@@ -990,7 +991,7 @@ def _check_entry_path_and_content(rel_path: str, raw_bytes: bytes | None) -> lis
             break
     if len(raw_bytes) >= 263 and raw_bytes[257:263] in (b"ustar\x00", b"ustar "):
         violations.append(f"FORBIDDEN_BINARY_MAGIC (TAR archive ustar): {norm}")
-    if b"\x00" in raw_bytes[:8192]:
+    if b"\x00" in raw_bytes:
         violations.append(f"FORBIDDEN_BINARY_NUL: {norm}")
 
     # Live secrets, home paths, private/CGNAT/IPv6 IPs, emails & hostnames are enforced UNCONDITIONALLY on EVERY file.
@@ -1184,7 +1185,10 @@ def check_s7_custody_and_git_boundary(
     for link_rel in symlinks_found:
         reasons.append(f"FORBIDDEN_SYMLINK: {link_rel}")
 
+    symlink_set = set(symlinks_found)
     for rel_path, raw_bytes in entries:
+        if rel_path in symlink_set:
+            continue
         reasons.extend(_check_entry_path_and_content(rel_path, raw_bytes))
         if (
             staged_entries is not None

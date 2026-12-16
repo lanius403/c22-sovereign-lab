@@ -32,6 +32,15 @@ jobs:
           bash -n pipeline/install_hooks.sh
           bash -n pipeline/git-hooks/pre-commit
 
+      - name: Verify HEAD commit uses noreply identity
+        run: |
+          for addr in $(git log -n 1 --format='%ae %ce'); do
+            case "$addr" in
+              *@users.noreply.github.com|*@example.com) ;;
+              *) echo "ERROR: direct commit email detected in HEAD metadata" >&2; exit 1 ;;
+            esac
+          done
+
       - name: Install hook and run mechanical coherence gate (INV1-INV14)
         run: |
           bash pipeline/install_hooks.sh
