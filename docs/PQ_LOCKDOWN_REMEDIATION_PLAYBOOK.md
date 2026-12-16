@@ -323,20 +323,28 @@ sudo ufw status verbose
 (
   set -euo pipefail
   TS_IP="$(tailscale ip -4)"
-  if [[ "${SSH_CONNECTION:-}" != *" ${TS_IP} "* ]]; then
-    echo "ERROR: Current SSH session is NOT arriving over tailscale0 (${TS_IP}). Reconnect over Tailscale first!" >&2
+  read -r _ _ SSH_LOCAL_IP SSH_LOCAL_PORT <<< "${SSH_CONNECTION:-}"
+  if [[ -z "$TS_IP" || "$SSH_LOCAL_IP" != "$TS_IP" ]]; then
+    echo "ERROR: Current SSH session is NOT arriving over tailscale0 (${TS_IP:-unknown}). Reconnect over Tailscale first!" >&2
+    exit 1
+  fi
+  if [[ ! "$SSH_LOCAL_PORT" =~ ^[0-9]+$ || "$SSH_LOCAL_PORT" -lt 1 || "$SSH_LOCAL_PORT" -gt 65535 ]]; then
+    echo "ERROR: Unable to parse active SSH server port from SSH_CONNECTION." >&2
     exit 1
   fi
 
-  sudo ufw default deny incoming
-  sudo ufw default allow outgoing
-
-  # Option A (least privilege, strict SSH-only): allow only TCP/22 on tailscale0
-  sudo ufw allow in on tailscale0 to any port 22 proto tcp comment 'SSH via Tailscale only'
+  # Add the active tailscale0 SSH allow rule BEFORE setting default deny incoming (avoids transient denial if ufw is already active)
+  sudo ufw allow in on tailscale0 to any port "$SSH_LOCAL_PORT" proto tcp comment 'SSH via Tailscale only'
 
   # Option B (only if hosting additional Tailnet-Lock-signed services on tailscale0):
   # sudo ufw allow in on tailscale0 to any port <SERVICE_PORT> proto tcp comment 'Internal tailnet service'
-  sudo ufw allow 41641/udp comment 'Tailscale WireGuard direct peer-to-peer'
+
+  # Optional: outbound WireGuard UDP hole-punching and DERP already work via default allow outgoing;
+  # uncomment ONLY if you specifically require inbound direct WireGuard UDP on a known LAN interface:
+  # sudo ufw allow in on <LAN_IFACE> to any port 41641 proto udp comment 'Tailscale WireGuard direct peer-to-peer'
+
+  sudo ufw default deny incoming
+  sudo ufw default allow outgoing
 
   # Interactive confirmation prompt (no --force)
   sudo ufw enable
@@ -395,12 +403,15 @@ sudo sshd -t && \
 ```
 *(Note: On Ubuntu 24.04 with systemd socket activation, `systemctl reload ssh` can report `ssh.service is not active` if no persistent daemon is running; `ssh.socket` spawns fresh `sshd` instances with the new config automatically.)*
 
-Verify effective policy AND test login from a **fresh second terminal** before closing your primary session:
+Verify effective policy AND test authenticated login from a **fresh second terminal** before closing your primary session (using `set -o pipefail` so any SSH authentication failure exits non-zero even if KEX output was printed):
 ```bash
-# From your workstation (second terminal):
-ssh -vvv -o BatchMode=yes linux-tailnet exit 2>&1 | grep -i 'kex: algorithm:'
+# From your workstation (second terminal) — fails closed if authentication OR PQ KEX fails:
+(
+  set -euo pipefail
+  ssh -vvv -o BatchMode=yes linux-tailnet true 2>&1 | grep -i 'kex: algorithm:'
+)
 ```
-**Expected output:** `debug1: kex: algorithm: sntrup761x25519-sha512@openssh.com`, while `ufw status verbose` allows only your explicitly permitted `tailscale0` port(s) and denies all other inbound interfaces.
+**Expected output:** exit status `0` and `debug1: kex: algorithm: sntrup761x25519-sha512@openssh.com`, while `ufw status verbose` allows only your explicitly permitted `tailscale0` port(s) and denies all other inbound interfaces.
 
 **OpenSSH `10.x` Upgrade Tracking Note (Ubuntu 24.04):**
 Ubuntu 24.04 currently ships OpenSSH `9.6p1`, which supports hybrid `sntrup761x25519-sha512@openssh.com` (NTRU Prime + X25519—post-quantum secure, though pre-FIPS 203). Track Ubuntu LTS security backports or the next LTS upgrade (`26.04`) to transition cleanly onto OpenSSH `10.x` and standardized NIST `FIPS 203` **`mlkem768x25519-sha256`**. When upgraded, update `KexAlgorithms` in `/etc/ssh/sshd_config.d/00-pq-hardening.conf` to:
@@ -412,8 +423,10 @@ Because re-imaging a server's root NVMe for full-disk encryption is disruptive, 
 
 **Part A — First-Time Provisioning ONLY (Fail-Closed Subshell Guard Against Overwriting Existing Vaults):**
 ```bash
-# 1. Install cryptsetup and age, and check free disk space FIRST
-sudo apt-get update && sudo apt-get install -y cryptsetup age
+# 1. Install cryptsetup and check free disk space FIRST
+# (Note: Ubuntu 24.04 apt ships an older `age` build without ML-KEM-768 PQ support; install upstream `age >= 1.4.0`
+#  from https://github.com/FiloSottile/age/releases and verify `age-keygen --help` before Part B!)
+sudo apt-get update && sudo apt-get install -y cryptsetup
 df -h "$HOME"
 
 # 2. Guarded creation inside a fail-closed subshell (aborts immediately on any error; never closes your SSH shell!)

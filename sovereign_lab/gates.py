@@ -1067,6 +1067,7 @@ def _coerce_staged_entries(
             items.append((norm, content))
         elif isinstance(entry, Mapping):
             path_val = _normalize_rel_path(str(entry.get("path", "")))
+            has_explicit_content = any(k in entry for k in ("bytes", "content", "text"))
             raw_content = (
                 entry.get("bytes")
                 if "bytes" in entry
@@ -1074,11 +1075,13 @@ def _coerce_staged_entries(
                 if "content" in entry
                 else entry.get("text")
             )
-            if raw_content is None and path_val:
+            if has_explicit_content:
+                content = _to_bytes(raw_content)
+            elif path_val:
                 disk_path = root / path_val
                 content = disk_path.read_bytes() if disk_path.is_file() else None
             else:
-                content = _to_bytes(raw_content)
+                content = None
             items.append((path_val, content))
         elif isinstance(entry, (tuple, list)) and len(entry) >= 2:
             items.append((_normalize_rel_path(str(entry[0])), _to_bytes(entry[1])))
@@ -1092,6 +1095,8 @@ def _collect_repo_entries(root: Path) -> tuple[list[tuple[str, bytes | None]], l
     used_git = False
     if (root / ".git").exists():
         try:
+            git_paths: set[str] = set()
+            all_git_ok = True
             for git_args in (
                 ["git", "-C", str(root), "-c", "core.quotepath=false", "ls-files", "-z"],
                 [
@@ -1107,13 +1112,17 @@ def _collect_repo_entries(root: Path) -> tuple[list[tuple[str, bytes | None]], l
                 ],
             ):
                 proc = subprocess.run(git_args, capture_output=True, check=False, timeout=5)
-                if proc.returncode == 0:
-                    used_git = True
-                    for raw in proc.stdout.split(b"\x00"):
-                        if raw:
-                            rel_paths.add(
-                                _normalize_rel_path(raw.decode("utf-8", errors="surrogateescape"))
-                            )
+                if proc.returncode != 0:
+                    all_git_ok = False
+                    break
+                for raw in proc.stdout.split(b"\x00"):
+                    if raw:
+                        git_paths.add(
+                            _normalize_rel_path(raw.decode("utf-8", errors="surrogateescape"))
+                        )
+            if all_git_ok:
+                rel_paths = git_paths
+                used_git = True
         except (OSError, subprocess.SubprocessError):
             used_git = False
 
@@ -1181,6 +1190,9 @@ def check_s7_custody_and_git_boundary(
         entries = _coerce_staged_entries(staged_entries, root)
     else:
         entries, symlinks_found = _collect_repo_entries(root)
+
+    if staged_entries is None and not entries:
+        reasons.append("EMPTY_SCAN_SET: no repository files enumerated")
 
     for link_rel in symlinks_found:
         reasons.append(f"FORBIDDEN_SYMLINK: {link_rel}")

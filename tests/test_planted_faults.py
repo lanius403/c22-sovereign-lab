@@ -175,6 +175,72 @@ def test_planted_fault_s7_custody_and_git_boundary() -> None:
     assert r_ovpn["gate_name"] == "S7_CUSTODY_AND_GIT_BOUNDARY"
     assert r_ovpn["verdict"] == "NO_GO"
 
+    # Explicit unreadable staged dict entry (bytes=None) MUST NOT fall back to working-tree README.md!
+    r_unreadable_dict = gates.check_s7_custody_and_git_boundary(
+        staged_entries=[{"path": "README.md", "bytes": None}],
+        repo_root=REPO_ROOT,
+    )
+    assert r_unreadable_dict["gate_name"] == "S7_CUSTODY_AND_GIT_BOUNDARY"
+    assert r_unreadable_dict["verdict"] == "NO_GO"
+    assert any("UNREADABLE_FILE" in reason for reason in r_unreadable_dict["reasons"])
+
+    # Late NUL byte past offset 8192 MUST fail closed across the entire blob!
+    r_late_nul = gates.check_s7_custody_and_git_boundary(
+        staged_entries=[("docs/late_nul.md", (b"A" * 10000) + b"\x00" + (b"B" * 16))],
+        repo_root=REPO_ROOT,
+    )
+    assert r_late_nul["gate_name"] == "S7_CUSTODY_AND_GIT_BOUNDARY"
+    assert r_late_nul["verdict"] == "NO_GO"
+    assert any("FORBIDDEN_BINARY_NUL" in reason for reason in r_late_nul["reasons"])
+
+
+def test_s7_empty_scan_and_partial_git_enumeration_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Empty directory with no sovereign_lab/ and zero files MUST fail closed!
+    empty_dir = tmp_path / "empty_repo"
+    empty_dir.mkdir()
+    r_empty = gates.check_s7_custody_and_git_boundary(repo_root=empty_dir)
+    assert r_empty["verdict"] == "NO_GO"
+    assert any("EMPTY_SCAN_SET" in reason for reason in r_empty["reasons"])
+
+    # If tracked `git ls-files -z` fails while untracked succeeds, fallback to os.walk MUST still scan files!
+    real_run = subprocess.run
+
+    def _fake_run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if isinstance(cmd, list) and "ls-files" in cmd and "--others" not in cmd:
+            return subprocess.CompletedProcess(cmd, 128, b"", b"simulated git failure")
+        if isinstance(cmd, list) and "ls-files" in cmd and "--others" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(gates.subprocess, "run", _fake_run)
+    entries, _ = gates._collect_repo_entries(REPO_ROOT)
+    assert len(entries) >= 20
+
+
+def test_linux_posture_collectors_fail_closed_when_live_tools_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Even if `ssh` client exists or static config files exist, Linux collectors MUST NOT infer GO
+    # when live `sshd -T` and `ufw status verbose` are unavailable.
+    monkeypatch.setattr(
+        posture_audit,
+        "_run_readonly_cmd",
+        lambda cmd, timeout_s=4: (1, "", "permission denied"),
+    )
+    warnings: list[str] = []
+    kex, pw, src = posture_audit._collect_ssh_posture("linux", warnings)
+    assert kex == []
+    assert pw is None
+    assert src == "unverified"
+    assert any("sshd -T unavailable" in w for w in warnings)
+
+    fw_warnings: list[str] = []
+    fw, stealth, deny = posture_audit._collect_firewall_posture("linux", fw_warnings)
+    assert (fw, stealth, deny) == (None, None, None)
+    assert any("unverified" in w for w in fw_warnings)
+
 
 def test_isolated_cli_subcommands(tmp_path: Path) -> None:
     cli_bin = REPO_ROOT / "bin" / "sovereign-lab.py"

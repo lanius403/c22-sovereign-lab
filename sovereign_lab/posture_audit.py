@@ -41,7 +41,7 @@ _PEM_PRIVATE_LINE_RE = re.compile(
 _WG_PRIVATE_KEY_RE = re.compile(
     r"(?im)^(\s*Private" + r"Key\s*=\s*)[A-Za-z0-9+/]{32,64}={0,2}\s*$",
 )
-_HOME_PATH_RE = re.compile(r"/(?:Users|home)/[^/\s\"'`)]+")
+_HOME_PATH_RE = re.compile(r"/(?:Users|home|Volumes|root)/[^/\s\"'`)]+")
 
 CHECK_NAMES: tuple[str, ...] = (
     "ssh_pq_kex_first",
@@ -238,9 +238,9 @@ def _remediation_for(check_name: str, os_family: str) -> list[str]:
         ]
     if check_name == "ssh_password_auth_disabled":
         return [
-            "# Review /etc/ssh/sshd_config.d/*.conf (first-match-wins; use 00- prefix) before applying:",
-            "printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n' | sudo tee /etc/ssh/sshd_config.d/00-no-password-auth.conf",
-            "sudo sshd -t && sudo sshd -T | grep -i '^passwordauthentication'",
+            "# Review /etc/ssh/sshd_config.d/*.conf (first-match-wins; use 00- prefix) and refuse to overwrite an existing drop-in:",
+            "( set -euo pipefail; DROPIN=/etc/ssh/sshd_config.d/00-no-password-auth.conf; [[ ! -e \"$DROPIN\" ]] || { echo \"ERROR: $DROPIN already exists\" >&2; exit 1; }; printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n' | sudo tee \"$DROPIN\" >/dev/null )",
+            "sudo sshd -t && sudo sshd -T | grep -q '^passwordauthentication no$' && (sudo systemctl reload ssh || sudo systemctl restart ssh.socket)",
         ]
     if check_name == "full_disk_encryption":
         if is_linux:
@@ -257,8 +257,8 @@ def _remediation_for(check_name: str, os_family: str) -> list[str]:
     if check_name == "host_firewall_and_stealth":
         if is_linux:
             return [
-                "# Run inside a fail-closed subshell ONLY after confirming SSH arrives over tailscale0:",
-                "( set -euo pipefail; TS_IP=$(tailscale ip -4); [[ \"${SSH_CONNECTION:-}\" == *\" $TS_IP \"* ]] || { echo 'Not connected over tailscale0' >&2; exit 1; }; sudo ufw default deny incoming; sudo ufw default allow outgoing; sudo ufw allow in on tailscale0 to any port 22 proto tcp; sudo ufw allow 41641/udp; sudo ufw enable; sudo ufw status verbose )",
+                "# Run inside a fail-closed subshell ONLY after confirming SSH arrives over tailscale0 (allows active SSH port BEFORE default deny):",
+                "( set -euo pipefail; TS_IP=$(tailscale ip -4); read -r _ _ SSH_LOCAL_IP SSH_LOCAL_PORT <<< \"${SSH_CONNECTION:-}\"; [[ -n \"$TS_IP\" && \"$SSH_LOCAL_IP\" == \"$TS_IP\" && \"$SSH_LOCAL_PORT\" =~ ^[0-9]+$ && \"$SSH_LOCAL_PORT\" -ge 1 && \"$SSH_LOCAL_PORT\" -le 65535 ]] || { echo 'Not connected over tailscale0 on a valid SSH port' >&2; exit 1; }; sudo ufw allow in on tailscale0 to any port \"$SSH_LOCAL_PORT\" proto tcp; sudo ufw default deny incoming; sudo ufw default allow outgoing; sudo ufw enable; sudo ufw status verbose )",
             ]
         return [
             "# Enable macOS Application Firewall and Stealth Mode (read current state first):",
@@ -674,7 +674,7 @@ def _parse_ssh_config_directives(text: str) -> tuple[list[str], str | None]:
     return kex, password_auth
 
 
-def _collect_ssh_posture(warnings: list[str]) -> tuple[list[str], Any, str]:
+def _collect_ssh_posture(os_family: str, warnings: list[str]) -> tuple[list[str], Any, str]:
     kex_algorithms: list[str] = []
     password_auth: Any = None
     source_parts: list[str] = []
@@ -682,7 +682,7 @@ def _collect_ssh_posture(warnings: list[str]) -> tuple[list[str], Any, str]:
     # 1. Prefer effective server config from `sshd -T` when permitted (resolves drop-ins & Match defaults).
     sshd_bin = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
     if sshd_bin:
-        rc, out, _ = _run_readonly_cmd([sshd_bin, "-T"])
+        rc, out, err = _run_readonly_cmd([sshd_bin, "-T"])
         if rc == 0 and out:
             k, p = _parse_ssh_config_directives(out)
             if k:
@@ -690,51 +690,33 @@ def _collect_ssh_posture(warnings: list[str]) -> tuple[list[str], Any, str]:
                 source_parts.append("sshd_effective")
             if p is not None:
                 password_auth = p
+        elif os_family == "linux":
+            warnings.append(
+                f"sshd -T unavailable (may require sudo); effective Linux SSH server policy unverified: "
+                f"{redact_sensitive_text((err or out).strip())}"
+            )
+    elif os_family == "linux":
+        warnings.append("sshd binary not found; effective Linux SSH server policy unverified.")
 
-    # 2. Fallback: read /etc/ssh/sshd_config.d/*.conf and /etc/ssh/sshd_config read-only (skipping Match blocks).
-    if not kex_algorithms or password_auth is None:
-        sshd_dir = Path("/etc/ssh/sshd_config.d")
-        try:
-            if sshd_dir.is_dir():
-                for conf_file in sorted(sshd_dir.glob("*.conf")):
-                    content = _read_text_safely(conf_file)
-                    if content:
-                        pre_match = re.split(r"(?im)^\s*Match\b", content, maxsplit=1)[0]
-                        k, p = _parse_ssh_config_directives(pre_match)
-                        if k and not kex_algorithms:
-                            kex_algorithms = k
-                            source_parts.append("sshd_config_files")
-                        if p is not None and password_auth is None:
-                            password_auth = p
-        except OSError:
-            pass
-
-        sshd_main = _read_text_safely(Path("/etc/ssh/sshd_config"))
-        if sshd_main:
-            pre_match = re.split(r"(?im)^\s*Match\b", sshd_main, maxsplit=1)[0]
-            k, p = _parse_ssh_config_directives(pre_match)
-            if k and not kex_algorithms:
-                kex_algorithms = k
-                source_parts.append("sshd_config_files")
-            if p is not None and password_auth is None:
-                password_auth = p
-
-    # 3. Query `ssh -G localhost` read-only for effective client KEX & auth defaults (clearly labeled).
-    if not kex_algorithms or password_auth is None:
-        ssh_bin = shutil.which("ssh")
-        if ssh_bin:
-            rc, out, err = _run_readonly_cmd([ssh_bin, "-G", "localhost"])
-            if rc == 0 and out:
-                k, p = _parse_ssh_config_directives(out)
-                if k and not kex_algorithms:
-                    kex_algorithms = k
-                    source_parts.append("ssh_client_effective")
-                if p is not None and password_auth is None:
-                    password_auth = p
-            elif err:
-                warnings.append(f"ssh -G localhost unavailable: {redact_sensitive_text(err.strip())}")
-        else:
-            warnings.append("ssh binary not found on PATH.")
+    # On Linux servers, NEVER substitute static sshd_config files or SSH client settings (`ssh -G`)
+    # for live effective `sshd -T` verification—missing privileges must fail closed rather than report GO.
+    if os_family != "linux":
+        # 2. Workstation fallback: query `ssh -G localhost` read-only for effective client KEX & auth defaults.
+        if not kex_algorithms or password_auth is None:
+            ssh_bin = shutil.which("ssh")
+            if ssh_bin:
+                rc, out, err = _run_readonly_cmd([ssh_bin, "-G", "localhost"])
+                if rc == 0 and out:
+                    k, p = _parse_ssh_config_directives(out)
+                    if k and not kex_algorithms:
+                        kex_algorithms = k
+                        source_parts.append("ssh_client_effective")
+                    if p is not None and password_auth is None:
+                        password_auth = p
+                elif err:
+                    warnings.append(f"ssh -G localhost unavailable: {redact_sensitive_text(err.strip())}")
+            else:
+                warnings.append("ssh binary not found on PATH.")
 
     if isinstance(password_auth, str):
         low = password_auth.lower()
@@ -844,21 +826,14 @@ def _collect_firewall_posture(
                 fw_enabled = "status: active" in low
                 default_deny = "deny (incoming)" in low or "reject (incoming)" in low
                 return fw_enabled, default_deny, default_deny
-            warnings.append(f"ufw status unavailable: {redact_sensitive_text((err or out).strip())}")
-        # Fallback: read ufw config files read-only if readable
-        ufw_conf = _read_text_safely(Path("/etc/ufw/ufw.conf"))
-        default_ufw = _read_text_safely(Path("/etc/default/ufw"))
-        if ufw_conf is not None:
-            fw_enabled = bool(re.search(r"(?im)^ENABLED\s*=\s*yes\b", ufw_conf))
-            default_deny = bool(
-                default_ufw
-                and re.search(
-                    r'(?im)^DEFAULT_INPUT_POLICY\s*=\s*"?(DROP|REJECT)"?\b',
-                    default_ufw,
-                )
+            warnings.append(
+                f"ufw status verbose unavailable (may require sudo); runtime Linux firewall state unverified: "
+                f"{redact_sensitive_text((err or out).strip())}"
             )
-            return fw_enabled, default_deny, default_deny
-    return None, None, None
+        else:
+            warnings.append("ufw binary not found; runtime Linux firewall state unverified.")
+        # Never infer live firewall enforcement from static /etc/ufw/ufw.conf; fail closed as unverified.
+        return None, None, None
 
 
 def _collect_tailnet_lock(os_family: str, warnings: list[str]) -> tuple[bool, Any]:
@@ -1026,7 +1001,7 @@ def collect_local_host_snapshot() -> dict[str, Any]:
     os_version = platform.platform()
     warnings: list[str] = []
 
-    kex_algorithms, ssh_password_auth, ssh_config_source = _collect_ssh_posture(warnings)
+    kex_algorithms, ssh_password_auth, ssh_config_source = _collect_ssh_posture(os_family, warnings)
     disk_enc_enabled, disk_enc_method = _collect_disk_encryption(os_family, warnings)
     fw_enabled, stealth_enabled, default_deny = _collect_firewall_posture(os_family, warnings)
     ts_installed, ts_lock = _collect_tailnet_lock(os_family, warnings)

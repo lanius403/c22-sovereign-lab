@@ -17,6 +17,8 @@ jobs:
         python-version: ["3.9", "3.12"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -32,14 +34,20 @@ jobs:
           bash -n pipeline/install_hooks.sh
           bash -n pipeline/git-hooks/pre-commit
 
-      - name: Verify HEAD commit uses noreply identity
+      - name: Verify commit history uses noreply identities
         run: |
-          for addr in $(git log -n 1 --format='%ae %ce'); do
+          addrs="$(git log --format='%ae%n%ce' | sort -u)"
+          if [ -z "$addrs" ]; then
+            echo "ERROR: unable to read commit emails from git history" >&2
+            exit 1
+          fi
+          while IFS= read -r addr; do
+            [ -n "$addr" ] || continue
             case "$addr" in
-              *@users.noreply.github.com|*@example.com) ;;
-              *) echo "ERROR: direct commit email detected in HEAD metadata" >&2; exit 1 ;;
+              *@users.noreply.github.com|noreply'@'github.com|*@example.com) ;;
+              *) echo "ERROR: direct commit email detected in git metadata: $addr" >&2; exit 1 ;;
             esac
-          done
+          done <<< "$addrs"
 
       - name: Install hook and run mechanical coherence gate (INV1-INV14)
         run: |
