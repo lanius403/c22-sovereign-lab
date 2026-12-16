@@ -227,7 +227,7 @@ def _remediation_for(check_name: str, os_family: str) -> list[str]:
                 "# On Ubuntu 24.04 (OpenSSH 9.6p1) in /etc/ssh/sshd_config.d/00-pq-hardening.conf:",
                 "KexAlgorithms sntrup761x25519-sha512@openssh.com",
                 "# Once upgraded to OpenSSH 10.x, prepend mlkem768x25519-sha256,sntrup761x25519-sha512,",
-                "sudo sshd -t && sudo sshd -T | grep -i '^kexalgorithms'",
+                "( set -euo pipefail; sudo sshd -t; CFG=\"$(sudo sshd -T)\"; grep -qiE '^kexalgorithms (mlkem|sntrup)' <<< \"$CFG\"; (sudo systemctl reload ssh || sudo systemctl restart ssh.socket) )",
             ]
         return [
             "# Review and update OpenSSH client KexAlgorithms so PQ hybrid KEX is negotiated first:",
@@ -240,7 +240,7 @@ def _remediation_for(check_name: str, os_family: str) -> list[str]:
         return [
             "# Review /etc/ssh/sshd_config.d/*.conf (first-match-wins; use 00- prefix) and refuse to overwrite an existing drop-in:",
             "( set -euo pipefail; DROPIN=/etc/ssh/sshd_config.d/00-no-password-auth.conf; [[ ! -e \"$DROPIN\" ]] || { echo \"ERROR: $DROPIN already exists\" >&2; exit 1; }; printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n' | sudo tee \"$DROPIN\" >/dev/null )",
-            "( set -euo pipefail; sudo sshd -t; CFG=\"$(sudo sshd -T)\"; grep -q '^passwordauthentication no$' <<< \"$CFG\"; (sudo systemctl reload ssh || sudo systemctl restart ssh.socket) )",
+            "( set -euo pipefail; sudo sshd -t; CFG=\"$(sudo sshd -T)\"; grep -q '^passwordauthentication no$' <<< \"$CFG\"; grep -q '^kbdinteractiveauthentication no$' <<< \"$CFG\"; grep -qiE '^kexalgorithms (mlkem|sntrup)' <<< \"$CFG\"; (sudo systemctl reload ssh || sudo systemctl restart ssh.socket) )",
         ]
     if check_name == "full_disk_encryption":
         if is_linux:
